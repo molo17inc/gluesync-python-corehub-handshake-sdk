@@ -118,8 +118,6 @@ async def test_connection_does_not_log_license_token_or_messages(tmp_path, all_l
             if "unexpected message" in all_logs.text:
                 break
             await asyncio.sleep(0.02)
-        # The client reconnects on every disconnection: do not start that here.
-        client._connection.on_disconnected = None
         await client.disconnect()
 
     # The secrets did travel, and the unexpected message is still reported.
