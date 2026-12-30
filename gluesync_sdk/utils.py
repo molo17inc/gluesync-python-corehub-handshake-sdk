@@ -102,7 +102,7 @@ def create_ssl_context_with_cryptography(keystore_path: str, keystore_password: 
                     )
                     
                     # If we got here, the password worked
-                    logger.info(f"Successfully loaded PKCS12 with password: {pwd_attempt}")
+                    logger.info("Successfully loaded PKCS12 file")
                     
                     # Write the certificate in PEM format
                     if certificate:
