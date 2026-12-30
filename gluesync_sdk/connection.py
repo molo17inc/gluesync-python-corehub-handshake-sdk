@@ -59,6 +59,12 @@ from .utils import get_error_from_close_reason
 
 logger = logging.getLogger("Gluesync.connection")
 
+# At DEBUG the websockets library logs the handshake headers and the content of
+# every frame, which here means the license and the token. Its own level keeps
+# this logger above DEBUG even when the application enables DEBUG elsewhere.
+websockets_logger = logging.getLogger("websockets.client.gluesync")
+websockets_logger.setLevel(logging.INFO)
+
 
 class WebSocketConnection:
     """
@@ -192,7 +198,8 @@ class WebSocketConnection:
                         self.connection_url,
                         additional_headers=self.headers,
                         ssl=self.ssl_context,
-                        ping_interval=None
+                        ping_interval=None,
+                        logger=websockets_logger
                     ),
                     timeout=self.timeout
                 )
@@ -204,7 +211,8 @@ class WebSocketConnection:
                             self.connection_url,
                             extra_headers=self.headers,
                             ssl=self.ssl_context,
-                            ping_interval=None
+                            ping_interval=None,
+                            logger=websockets_logger
                         ),
                         timeout=self.timeout
                     )
@@ -215,7 +223,8 @@ class WebSocketConnection:
                         websockets.connect(
                             self.connection_url,
                             ssl=self.ssl_context,
-                            ping_interval=None
+                            ping_interval=None,
+                            logger=websockets_logger
                         ),
                         timeout=self.timeout
                     )
@@ -385,7 +394,7 @@ class WebSocketConnection:
         try:
             while self.is_connected:
                 message = await self.ws.recv()
-                logger.debug(f"Received message from CoreHub: {message}")
+                logger.debug(f"Received message from CoreHub (length: {len(message)})")
 
                 # Any inbound message proves the peer is alive: feed the
                 # liveness watchdog in _ping_loop.
@@ -395,7 +404,7 @@ class WebSocketConnection:
                 if message == "pong":
                     logger.debug("Received 'pong' from CoreHub")
                 else:
-                    logger.warning(f"Received unexpected message: {message}")
+                    logger.warning(f"Received unexpected message (length: {len(message)})")
         except asyncio.CancelledError:
             logger.debug("Receive task cancelled")
         except websockets_connection_closed_exceptions as e:
