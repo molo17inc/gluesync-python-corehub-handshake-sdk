@@ -339,19 +339,33 @@ class GluesyncClient:
         self._connection.on_error = self._handle_error
         
         # Connect to the server
-        token = await self._connection.connect()
+        connection = self._connection
+        token = await connection.connect()
+        if connection.closed_by_client and connection.is_connected:
+            # disconnect() was called while the handshake was in progress
+            await connection.disconnect()
+            raise GluesyncConnectionError("Disconnected by client while connecting")
         self._token = token
         return token
     
     async def disconnect(self):
         """
-        Disconnect from the CoreHub.
+        Disconnect from the CoreHub and stay disconnected.
+        
+        No reconnection follows, and one already in progress is stopped.
+        Call connect() to connect again; automatic reconnection on a lost
+        connection then works as before.
         
         Raises:
             GluesyncConnectionError: If an error occurs during disconnection
         """
+        if self._connection is not None:
+            self._connection.closed_by_client = True
+        reconnection_stopped = await self._stop_reconnect_task()
+        
         if not self.is_connected:
-            logger.warning("Not connected to CoreHub")
+            if not reconnection_stopped:
+                logger.warning("Not connected to CoreHub")
             return
             
         await self._connection.disconnect()
@@ -381,9 +395,14 @@ class GluesyncClient:
             reason: The reason for disconnection
         """
         logger.info(f"Disconnected from CoreHub: {reason}")
+        connection = self._connection
         
         if self.on_disconnected:
             await self._call_callback(self.on_disconnected, reason)
+        
+        # Checked after the callback, which may call disconnect() itself
+        if connection.closed_by_client:
+            return
         
         # Start the reconnection process if not already reconnecting
         if not self._reconnecting:
@@ -424,6 +443,24 @@ class GluesyncClient:
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect())
             
+    async def _stop_reconnect_task(self) -> bool:
+        """
+        Stop the reconnection task and wait until it has ended.
+        
+        Returns:
+            True if a reconnection was in progress, False otherwise
+        """
+        task = self._reconnect_task
+        if task is None or task.done():
+            return False
+        # Called from a callback of the reconnection: the task cannot wait for
+        # itself, it ends when it finds closed_by_client set.
+        if task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.wait({task})
+        logger.info("Reconnection stopped by client")
+        return True
+            
     async def _reconnect(self):
         """
         Reconnection logic with retry and exponential backoff.
@@ -437,6 +474,8 @@ class GluesyncClient:
           reconnection succeeds or the application is shut down.
         - When the backoff delay reaches the maximum, reset it to 1 second
           and increment a cycle counter (infinite retry with periodic reset).
+        - disconnect() ends it. The closed_by_client checks are needed besides
+          the cancellation: asyncio.wait_for can swallow one before Python 3.12.
         """
         if self._reconnecting:
             return
@@ -452,9 +491,10 @@ class GluesyncClient:
         backoff_delay = 1.0
         max_backoff = 30.0
         cycle_count = 0
+        previous_host = None
 
         try:
-            while True:
+            while not self._connection.closed_by_client:
                 # Defined here so the except handler below can always reference
                 # it safely, even when Phase 2 (discovery) is skipped.
                 previous_host = None
@@ -504,6 +544,8 @@ class GluesyncClient:
                         ssl_context=self.ssl_context,
                         verify_ssl=self.verify_ssl,
                     )
+                    if self._connection.closed_by_client:
+                        return
 
                     if previous_host and previous_host != corehub_address:
                         logger.info(
@@ -519,6 +561,9 @@ class GluesyncClient:
                     return
 
                 except Exception as reconnect_error:
+                    if self._connection.closed_by_client:
+                        return
+
                     retry_count += 1
                     logger.warning(
                         f"Reconnection attempt {retry_count} (cycle {cycle_count}) failed: {reconnect_error}"
@@ -543,6 +588,9 @@ class GluesyncClient:
                             f"Completed backoff cycle {cycle_count}, resetting delay to 1 second"
                         )
         finally:
+            # Stopped during discovery: keep the known host for a later connect()
+            if not self.host and previous_host:
+                self.host = previous_host
             self._reconnecting = False
             
     async def _attempt_reconnect(self):
@@ -568,6 +616,8 @@ class GluesyncClient:
             
             # Connect to the server
             token = await self._connection.connect()
+            if self._connection.closed_by_client:
+                return token
             self._token = token
             
             # Successfully reconnected

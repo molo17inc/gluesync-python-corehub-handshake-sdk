@@ -189,7 +189,7 @@ The main class for interacting with Gluesync CoreHub.
 #### Methods
 
 - **`connect()`**: Establishes a WebSocket connection to the CoreHub
-- **`disconnect()`**: Closes the WebSocket connection
+- **`disconnect()`**: Closes the WebSocket connection and stops automatic reconnection until the next `connect()`
 - **`is_connected()`**: Returns the connection status
 - **`get_token()`**: Returns the JWT token received from CoreHub
 
