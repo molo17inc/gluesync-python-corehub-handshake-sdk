@@ -118,6 +118,9 @@ class WebSocketConnection:
         # Monotonic timestamp of the last message received from the CoreHub.
         # Used by the ping loop's liveness watchdog.
         self._last_pong_time = None
+        # Set by the client when the application asked to disconnect: the end of
+        # this connection must not start a reconnection.
+        self.closed_by_client = False
         
         # Event handlers
         self.on_connected: Optional[Callable[[str], Any]] = None
@@ -258,6 +261,12 @@ class WebSocketConnection:
                 await self._call_callback(self.on_connected, self.token)
             
             return self.token
+            
+        except asyncio.CancelledError:
+            # Stopped during the handshake: do not leave the socket open.
+            if self.ws is not None and not self._connected:
+                await self.ws.close()
+            raise
             
         except asyncio.TimeoutError:
             logger.error(f"Connection to {self.connection_url} timed out")
