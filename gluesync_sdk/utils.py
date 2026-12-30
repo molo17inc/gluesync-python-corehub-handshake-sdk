@@ -51,6 +51,22 @@ CERT_FORMAT_PEM = "PEM"
 CERT_FORMAT_DER = "DER"
 
 
+def _remove_temporary_file(file) -> None:
+    """
+    Close and delete a temporary file.
+    A failure is logged and not raised, so that it cannot keep other files from being deleted.
+    """
+    try:
+        # Windows cannot delete an open file
+        file.close()
+    except Exception as e:
+        logger.warning(f"Failed to close temporary file {file.name}: {e}")
+    try:
+        os.unlink(file.name)
+    except Exception as e:
+        logger.warning(f"Failed to delete temporary file {file.name}: {e}")
+
+
 def create_ssl_context_with_cryptography(keystore_path: str, keystore_password: str = None) -> tuple[ssl.SSLContext, str]:
     """
     Create an SSL context using the cryptography library, which can handle various certificate formats.
@@ -209,13 +225,10 @@ def create_ssl_context_with_cryptography(keystore_path: str, keystore_password: 
         logger.error(f"Failed to create SSL context with cryptography: {e}")
         raise
     finally:
-        # Clean up temporary files
-        if not success:
-            try:
-                os.unlink(cert_file.name)
-                os.unlink(key_file.name)
-            except Exception as cleanup_error:
-                logger.warning(f"Failed to clean up temporary files: {cleanup_error}")
+        # The SSL context has read the files by now: never leave them on disk,
+        # since one of them holds the unencrypted private key
+        _remove_temporary_file(key_file)
+        _remove_temporary_file(cert_file)
 
 
 def create_ssl_context_from_pkcs12(keystore_path: str, keystore_password: str) -> ssl.SSLContext:
@@ -320,7 +333,8 @@ def create_ssl_context_from_jks(keystore_path: str, keystore_password: str, alia
             ks = jks.KeyStore.load(keystore_path, password)
             
             # Get all certificates from the keystore
-            with tempfile.NamedTemporaryFile(delete=False) as ca_cert_file:
+            ca_cert_file = tempfile.NamedTemporaryFile(delete=False)
+            try:
                 # If alias is specified, only extract that certificate
                 if alias and alias in ks.certs:
                     cert = ks.certs[alias]
@@ -329,12 +343,12 @@ def create_ssl_context_from_jks(keystore_path: str, keystore_password: str, alia
                     # Otherwise extract all certificates
                     for cert_alias, cert in ks.certs.items():
                         ca_cert_file.write(cert.cert)
-            
-            # Load certificates to the SSL context
-            context.load_verify_locations(cafile=ca_cert_file.name)
-            
-            # Clean up temporary file
-            os.unlink(ca_cert_file.name)
+                ca_cert_file.close()
+                
+                # Load certificates to the SSL context
+                context.load_verify_locations(cafile=ca_cert_file.name)
+            finally:
+                _remove_temporary_file(ca_cert_file)
             
             # Configure SSL settings
             context.check_hostname = True
