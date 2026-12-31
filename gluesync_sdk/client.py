@@ -322,6 +322,12 @@ class GluesyncClient:
                 logger.error(f"Failed to discover CoreHub: {e}")
                 raise GluesyncConnectionError(f"Failed to discover CoreHub: {e}")
             
+        # A previous connection may be closed but not reported yet: its late
+        # report must not start a reconnection next to the new connection.
+        if self._connection is not None:
+            self._connection.on_disconnected = None
+            self._connection.on_error = None
+            
         # Create a new connection
         self._connection = WebSocketConnection(
             host=host,

@@ -321,9 +321,10 @@ class WebSocketConnection:
             if self._receive_task and not self._receive_task.done():
                 self._receive_task.cancel()
             
-            # Close the WebSocket connection
-            await self.ws.close()
+            # Close the WebSocket connection. Not connected from here on, so that
+            # a loop still ending does not report the closed socket as lost.
             self._connected = False
+            await self.ws.close()
             self.token = None
             
             logger.info("Disconnected from CoreHub")
@@ -385,6 +386,8 @@ class WebSocketConnection:
                 # Bound the send so a half-open socket cannot block forever.
                 await asyncio.wait_for(self.ws.send("ping"), timeout=self.timeout)
                 logger.debug("Sent 'ping' to CoreHub")
+
+            await self._report_closed_socket()
         except asyncio.CancelledError:
             logger.debug("Ping task cancelled")
         except Exception as e:
@@ -414,6 +417,8 @@ class WebSocketConnection:
                     logger.debug("Received 'pong' from CoreHub")
                 else:
                     logger.warning(f"Received unexpected message (length: {len(message)})")
+
+            await self._report_closed_socket()
         except asyncio.CancelledError:
             logger.debug("Receive task cancelled")
         except websockets_connection_closed_exceptions as e:
@@ -424,10 +429,12 @@ class WebSocketConnection:
                 error_message = get_error_from_close_reason(str(e.reason))
             except AttributeError:
                 error_message = str(e)
-            logger.error(f"Connection closed: {error_message}")
             
-            if was_connected and self.on_disconnected:
-                await self._call_callback(self.on_disconnected, error_message)
+            # Otherwise the ping loop has already reported it
+            if was_connected:
+                logger.error(f"Connection closed: {error_message}")
+                if self.on_disconnected:
+                    await self._call_callback(self.on_disconnected, error_message)
         except Exception as e:
             logger.error(f"Error in receive loop: {e}")
             was_connected = self._connected
@@ -436,6 +443,39 @@ class WebSocketConnection:
                 await self._call_callback(self.on_error, e)
             if was_connected and self.on_disconnected:
                 await self._call_callback(self.on_disconnected, f"Connection error: {e}")
+    
+    async def _report_closed_socket(self):
+        """
+        Report a connection that a loop found closed without an exception.
+
+        On a close frame the websockets library leaves the OPEN state at once,
+        while ``recv`` raises only when the TCP connection ends too. The CoreHub
+        can leave TCP open after its close frame (it does when a module's license
+        ends), and ``recv`` then waits for good: the ping loop is the one to
+        notice. The receive loop gets here when a message and the close frame
+        arrive together.
+
+        Does nothing when the end of the connection is already reported, or when
+        the client asked for it.
+        """
+        if not self._connected:
+            return
+        self._connected = False
+
+        close_frame = getattr(getattr(self.ws, "protocol", None), "close_rcvd", None)
+        reason = getattr(close_frame, "reason", None) or "Closed by the CoreHub"
+        error_message = get_error_from_close_reason(reason)
+        logger.error(f"Connection closed: {error_message}")
+
+        if self.on_disconnected:
+            await self._call_callback(self.on_disconnected, error_message)
+
+        # Ends the TCP connection if the CoreHub does not, after the library's
+        # close timeout. This also ends a receive loop waiting in recv().
+        try:
+            await self.ws.close()
+        except Exception as e:
+            logger.debug(f"Error closing the socket: {e}")
     
     async def _call_callback(self, callback: Callable, *args, **kwargs):
         """
