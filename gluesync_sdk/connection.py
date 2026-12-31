@@ -124,9 +124,6 @@ class WebSocketConnection:
         # Monotonic timestamp of the last message received from the CoreHub.
         # Used by the ping loop's liveness watchdog.
         self._last_pong_time = None
-        # Set by the client when the application asked to disconnect: the end of
-        # this connection must not start a reconnection.
-        self.closed_by_client = False
         
         # Event handlers
         self.on_connected: Optional[Callable[[str], Any]] = None
@@ -189,6 +186,17 @@ class WebSocketConnection:
             GluesyncTimeoutError: If the connection times out
         """
         try:
+            return await self._connect()
+        finally:
+            # Refused, timed out or cancelled: do not leave the socket open.
+            if not self._connected:
+                self._drop_socket()
+    
+    async def _connect(self) -> str:
+        """
+        Open the WebSocket, perform the handshake and start the loops.
+        """
+        try:
             # Connect to the WebSocket server
             try:
                 # Try with additional_headers (websockets >= 11.0)
@@ -243,15 +251,14 @@ class WebSocketConnection:
             
             # Wait for the token response
             logger.debug("Waiting for token response from CoreHub...")
-            response = await asyncio.wait_for(
-                self.ws.recv(),
-                timeout=self.timeout
-            )
+            response = await self._receive_token()
             logger.debug(f"Received response from CoreHub (length: {len(response) if response else 0} chars)")
             
             # Check if the response is "pong" (should not happen at this stage)
             if response == "pong":
                 raise GluesyncHandshakeError("Unexpected 'pong' message during handshake")
+            if not isinstance(response, str) or not response.strip():
+                raise GluesyncHandshakeError("The CoreHub answered the handshake without a token")
                 
             # Store the token
             self.token = response
@@ -270,12 +277,6 @@ class WebSocketConnection:
                 await self._call_callback(self.on_connected, self.token)
             
             return self.token
-            
-        except asyncio.CancelledError:
-            # Stopped during the handshake: do not leave the socket open.
-            if self.ws is not None and not self._connected:
-                await self.ws.close()
-            raise
             
         except asyncio.TimeoutError:
             logger.error(f"Connection to {self.connection_url} timed out")
@@ -339,6 +340,29 @@ class WebSocketConnection:
                 await self._call_callback(self.on_error, e)
             raise GluesyncConnectionError(f"Error during disconnection: {e}")
     
+    async def _receive_token(self):
+        """
+        Wait for the answer to "hello".
+
+        A CoreHub that refuses the license sends a close frame and can leave the
+        TCP connection open: ``recv`` then does not raise, so the state of the
+        socket is looked at while waiting (see _report_closed_socket).
+        """
+        receiving = asyncio.ensure_future(self.ws.recv())
+        deadline = asyncio.get_running_loop().time() + self.timeout
+        try:
+            while not receiving.done():
+                refusal = self._close_reason()
+                if refusal is not None:
+                    raise GluesyncConnectionError(refusal)
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise asyncio.TimeoutError()
+                await asyncio.wait({receiving}, timeout=min(0.1, self.timeout))
+            return receiving.result()
+        finally:
+            if not receiving.done():
+                receiving.cancel()
+    
     def _start_ping_task(self):
         """
         Start the ping task to keep the connection alive.
@@ -391,13 +415,7 @@ class WebSocketConnection:
         except asyncio.CancelledError:
             logger.debug("Ping task cancelled")
         except Exception as e:
-            logger.error(f"Error in ping loop: {e}")
-            was_connected = self._connected
-            self._connected = False
-            if self.on_error:
-                await self._call_callback(self.on_error, e)
-            if was_connected and self.on_disconnected:
-                await self._call_callback(self.on_disconnected, f"Ping error: {e}")
+            await self._report_lost(f"Ping error: {e}", e)
     
     async def _receive_loop(self):
         """
@@ -422,27 +440,14 @@ class WebSocketConnection:
         except asyncio.CancelledError:
             logger.debug("Receive task cancelled")
         except websockets_connection_closed_exceptions as e:
-            was_connected = self._connected
-            self._connected = False
-            # Handle different exception formats
+            # Different versions of the library expose the reason differently
             try:
                 error_message = get_error_from_close_reason(str(e.reason))
             except AttributeError:
                 error_message = str(e)
-            
-            # Otherwise the ping loop has already reported it
-            if was_connected:
-                logger.error(f"Connection closed: {error_message}")
-                if self.on_disconnected:
-                    await self._call_callback(self.on_disconnected, error_message)
+            await self._report_lost(error_message or "Closed by the CoreHub")
         except Exception as e:
-            logger.error(f"Error in receive loop: {e}")
-            was_connected = self._connected
-            self._connected = False
-            if self.on_error:
-                await self._call_callback(self.on_error, e)
-            if was_connected and self.on_disconnected:
-                await self._call_callback(self.on_disconnected, f"Connection error: {e}")
+            await self._report_lost(f"Connection error: {e}", e)
     
     async def _report_closed_socket(self):
         """
@@ -454,6 +459,29 @@ class WebSocketConnection:
         ends), and ``recv`` then waits for good: the ping loop is the one to
         notice. The receive loop gets here when a message and the close frame
         arrive together.
+        """
+        await self._report_lost(self._close_reason() or "Closed by the CoreHub")
+    
+    def _close_reason(self) -> Optional[str]:
+        """
+        Get the reason of the CoreHub's close frame, None when it sent none.
+        """
+        close_frame = getattr(getattr(self.ws, "protocol", None), "close_rcvd", None)
+        if close_frame is None:
+            return None
+        return get_error_from_close_reason(close_frame.reason or "") or "Closed by the CoreHub"
+    
+    async def report_if_closed(self):
+        """
+        Report the end of this connection now if no loop has done it yet.
+        """
+        if not self.is_connected:
+            await self._report_closed_socket()
+    
+    async def _report_lost(self, reason: str, error: Optional[Exception] = None):
+        """
+        The one way a connection that the client did not close ends: log it, drop
+        the socket and call the callbacks, once.
 
         Does nothing when the end of the connection is already reported, or when
         the client asked for it.
@@ -461,21 +489,28 @@ class WebSocketConnection:
         if not self._connected:
             return
         self._connected = False
-
-        close_frame = getattr(getattr(self.ws, "protocol", None), "close_rcvd", None)
-        reason = getattr(close_frame, "reason", None) or "Closed by the CoreHub"
-        error_message = get_error_from_close_reason(reason)
-        logger.error(f"Connection closed: {error_message}")
-
+        logger.error(f"Connection closed: {reason}")
+        
+        self._drop_socket()
+        for task in (self._ping_task, self._receive_task):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+        
+        if error is not None and self.on_error:
+            await self._call_callback(self.on_error, error)
         if self.on_disconnected:
-            await self._call_callback(self.on_disconnected, error_message)
+            await self._call_callback(self.on_disconnected, reason)
+    
+    def _drop_socket(self):
+        """
+        End the TCP connection at once.
 
-        # Ends the TCP connection if the CoreHub does not, after the library's
-        # close timeout. This also ends a receive loop waiting in recv().
-        try:
-            await self.ws.close()
-        except Exception as e:
-            logger.debug(f"Error closing the socket: {e}")
+        A closing handshake would only delay the reconnection: the CoreHub has
+        closed the connection, does not answer, or never accepted it.
+        """
+        transport = getattr(self.ws, "transport", None)
+        if transport is not None:
+            transport.abort()
     
     async def _call_callback(self, callback: Callable, *args, **kwargs):
         """

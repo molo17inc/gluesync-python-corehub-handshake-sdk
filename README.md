@@ -227,73 +227,23 @@ await client.connect()
 
 ### Connection Resilience
 
-Implement an automatic reconnection strategy for your application:
+The client restores a lost connection by itself; the application has nothing to implement. After a first successful `connect()`, and until `disconnect()`:
+
+- Every end of the connection starts a reconnection: a close with any code, a TCP reset, a CoreHub that stops answering pings, an unexpected error. A close is noticed within one `ping_interval`.
+- There is no last attempt. The first starts at once; the waits then double from 1 to 30 seconds, up to half of each being random. They start again from zero after a connection that held for 30 seconds.
+- Each attempt reads the license file again and gets a fresh token, so a license replaced after its end is picked up without a restart.
+- There is one reconnection and one connection at a time. A `connect()` called meanwhile joins them; if it fails, the reconnection goes on.
+- A callback that fails, or does not return within 10 seconds, does not stop the reconnection. A synchronous callback runs on the event loop: it must not block.
+
+A first `connect()` that fails raises its error and is not retried: that is up to the application.
 
 ```python
-import asyncio
-from gluesync_sdk import GluesyncClient
+client.on_disconnected = lambda reason: print(f"Lost: {reason}")
+client.on_reconnecting = lambda: print("Reconnecting...")
+# Also called after the first connection: the token changes at each one
+client.on_token_updated = lambda token: use_token(token)
 
-# Reconnection settings
-MAX_RECONNECT_ATTEMPTS = 5
-RECONNECT_DELAY = 2.0  # Base delay in seconds
-reconnecting = False
-
-async def on_disconnected(reason):
-    """Handle disconnection and trigger reconnection"""
-    global reconnecting
-    print(f"Disconnected: {reason}")
-    
-    if not reconnecting:
-        reconnecting = True
-        asyncio.create_task(attempt_reconnect())
-
-async def attempt_reconnect():
-    """Attempt to reconnect with exponential backoff"""
-    global client, reconnecting
-    attempt = 0
-    
-    while reconnecting and (attempt < MAX_RECONNECT_ATTEMPTS):
-        attempt += 1
-        delay = min(RECONNECT_DELAY * (2 ** (attempt - 1)), 30)  # Exponential backoff
-        
-        print(f"Reconnecting in {delay:.1f} seconds (attempt {attempt}/{MAX_RECONNECT_ATTEMPTS})")
-        await asyncio.sleep(delay)
-        
-        try:
-            await client.connect()
-            print("Reconnected successfully!")
-            reconnecting = False
-            break
-        except Exception as e:
-            print(f"Reconnection failed: {e}")
-    
-    if reconnecting:
-        print(f"Failed to reconnect after {MAX_RECONNECT_ATTEMPTS} attempts")
-        reconnecting = False
-
-async def main():
-    global client
-    
-    client = GluesyncClient(
-        host=None,  # Use autodiscovery
-        license_file_path="/path/to/gs-license.dat",
-        module_tag="resilient-module"
-    )
-    
-    # Register the disconnection handler
-    client.on_disconnected = on_disconnected
-    
-    try:
-        await client.connect()
-        print(f"Connected with token: {client.token[:10]}...")
-        
-        # Keep the application running
-        while True:
-            await asyncio.sleep(1)
-            
-    except KeyboardInterrupt:
-        await client.disconnect()
-        print("Disconnected")
+await client.connect()
 ```
 
 ## Error Handling
