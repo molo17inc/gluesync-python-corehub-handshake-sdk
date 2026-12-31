@@ -26,6 +26,7 @@ Copyright (C) 2025 MOLO17. All rights reserved.
 import asyncio
 import logging
 import os
+import random
 import ssl
 from typing import Optional, Dict, Callable, Any, Union
 
@@ -42,6 +43,17 @@ from .exceptions import (
 
 
 logger = logging.getLogger("Gluesync.client")
+
+# Seconds between two reconnection attempts. The first attempt after a connection
+# that held starts at once; the waits then double from the first to the longest.
+FIRST_RETRY_DELAY = 1.0
+MAX_RETRY_DELAY = 30.0
+# A connection that lasted this long puts the waits back to the start. A CoreHub
+# that accepts and closes again and again is not one to call without a pause.
+HELD_LONG_ENOUGH = 30.0
+# How long an asynchronous callback of the application can hold up the client.
+# It then goes on in the background: a reconnection never depends on it.
+CALLBACK_WAIT = 10.0
 
 
 class GluesyncClient:
@@ -204,6 +216,14 @@ class GluesyncClient:
         self._token = None
         self._reconnecting = False
         self._reconnect_task = None
+        # True from connect() to disconnect(): a lost connection is restored.
+        self._stay_connected = False
+        # One handshake at a time. Created on the event loop that uses it.
+        self._handshake_lock = None
+        self._connected_at = None
+        # Reconnection attempts since a connection last held
+        self._attempts = 0
+        self._callback_tasks = set()
         
         # Event handlers
         self.on_connected: Optional[Callable[[str], Any]] = None
@@ -304,49 +324,76 @@ class GluesyncClient:
             logger.warning("Already connected to CoreHub")
             return self.token
         
-        # Use autodiscovery if host is not provided
-        host = self.host
-        if host is None:
-            try:
-                logger.info("No host provided, using UDP autodiscovery to find CoreHub...")
-                host = await get_corehub_address(
-                    start_port=self.discovery_start_port,
-                    port_range=self.discovery_port_range,
-                    ssl_context=self.ssl_context,
-                    verify_ssl=self.verify_ssl
-                )
-                # Save the discovered host to the instance
-                self.host = host
-                logger.info(f"CoreHub discovered at {host}")
-            except Exception as e:
-                logger.error(f"Failed to discover CoreHub: {e}")
-                raise GluesyncConnectionError(f"Failed to discover CoreHub: {e}")
-            
-        # Create a new connection
-        self._connection = WebSocketConnection(
-            host=host,
-            port=self.port,
-            headers=self.get_connection_headers(),
-            ssl_context=self.ssl_context,
-            ping_interval=self.ping_interval,
-            timeout=self.timeout,
-            verify_ssl=self.verify_ssl
-        )
-        
-        # Set up event handlers
-        self._connection.on_connected = self._handle_connected
-        self._connection.on_disconnected = self._handle_disconnected
-        self._connection.on_error = self._handle_error
-        
-        # Connect to the server
-        connection = self._connection
-        token = await connection.connect()
-        if connection.closed_by_client and connection.is_connected:
+        stayed_connected = self._stay_connected
+        self._stay_connected = True
+        try:
+            token = await self._open_connection()
+        except BaseException:
+            # A first connection is the caller's to retry. A lost one is not: its
+            # reconnection goes on.
+            if not stayed_connected:
+                self._stay_connected = False
+            raise
+        if not self._stay_connected and self.is_connected:
             # disconnect() was called while the handshake was in progress
-            await connection.disconnect()
+            await self._connection.disconnect()
             raise GluesyncConnectionError("Disconnected by client while connecting")
-        self._token = token
         return token
+    
+    async def _open_connection(self) -> str:
+        """
+        Open a connection and perform the handshake, unless there is one already.
+        
+        Returns:
+            The JWT token received from the server
+        """
+        if self._handshake_lock is None:
+            self._handshake_lock = asyncio.Lock()
+        async with self._handshake_lock:
+            if self.is_connected:
+                return self.token
+            if self._connection is not None:
+                # Its end must be reported before the new connection, not after it
+                await self._connection.report_if_closed()
+            
+            if self.host is None:
+                await self._discover_host()
+            
+            # Read at each attempt: the license can be replaced at any time
+            headers = self.get_connection_headers()
+            connection = WebSocketConnection(
+                host=self.host,
+                port=self.port,
+                headers=headers,
+                ssl_context=self.ssl_context,
+                ping_interval=self.ping_interval,
+                timeout=self.timeout,
+                verify_ssl=self.verify_ssl
+            )
+            connection.on_connected = self._handle_connected
+            connection.on_disconnected = self._handle_disconnected
+            connection.on_error = self._handle_error
+            self._connection = connection
+            
+            self._token = await connection.connect()
+            return self._token
+    
+    async def _discover_host(self):
+        """
+        Find the CoreHub on the local network and keep its address.
+        """
+        try:
+            logger.info("No host provided, using UDP autodiscovery to find CoreHub...")
+            self.host = await get_corehub_address(
+                start_port=self.discovery_start_port,
+                port_range=self.discovery_port_range,
+                ssl_context=self.ssl_context,
+                verify_ssl=self.verify_ssl
+            )
+            logger.info(f"CoreHub discovered at {self.host}")
+        except Exception as e:
+            logger.error(f"Failed to discover CoreHub: {e}")
+            raise GluesyncConnectionError(f"Failed to discover CoreHub: {e}")
     
     async def disconnect(self):
         """
@@ -359,8 +406,7 @@ class GluesyncClient:
         Raises:
             GluesyncConnectionError: If an error occurs during disconnection
         """
-        if self._connection is not None:
-            self._connection.closed_by_client = True
+        self._stay_connected = False
         reconnection_stopped = await self._stop_reconnect_task()
         
         if not self.is_connected:
@@ -379,6 +425,7 @@ class GluesyncClient:
         """
         logger.info("Connected to CoreHub successfully")
         self._token = token
+        self._connected_at = asyncio.get_running_loop().time()
         
         if self.on_connected:
             await self._call_callback(self.on_connected, token)
@@ -395,17 +442,13 @@ class GluesyncClient:
             reason: The reason for disconnection
         """
         logger.info(f"Disconnected from CoreHub: {reason}")
-        connection = self._connection
+        self._connection_ended(asyncio.get_running_loop().time() - self._connected_at)
         
         if self.on_disconnected:
             await self._call_callback(self.on_disconnected, reason)
         
         # Checked after the callback, which may call disconnect() itself
-        if connection.closed_by_client:
-            return
-        
-        # Start the reconnection process if not already reconnecting
-        if not self._reconnecting:
+        if self._stay_connected:
             self._start_reconnect_task()
     
     async def _handle_error(self, error: Exception):
@@ -431,17 +474,63 @@ class GluesyncClient:
         """
         try:
             result = callback(*args, **kwargs)
-            if asyncio.iscoroutine(result):
-                await result
-        except Exception as e:
-            logger.error(f"Error in callback: {e}")
+        except (Exception, asyncio.CancelledError) as e:
+            logger.error(f"Error in callback: {e!r}")
+            return
+        if not asyncio.iscoroutine(result):
+            return
+        
+        # In a task of its own: nothing it does, or fails to do, ends the caller.
+        # A callback can also call disconnect(), which stops the reconnection
+        # that waits here.
+        task = asyncio.ensure_future(result)
+        self._callback_tasks.add(task)
+        task.add_done_callback(self._callback_done)
+        await asyncio.wait({task}, timeout=CALLBACK_WAIT)
+        if not task.done():
+            logger.warning(
+                f"A callback has not returned after {CALLBACK_WAIT:g} seconds: going on without it"
+            )
+    
+    def _callback_done(self, task: asyncio.Task):
+        """
+        Log how a callback of the application failed, if it did.
+        """
+        self._callback_tasks.discard(task)
+        if task.cancelled():
+            logger.error("Error in callback: cancelled")
+        elif task.exception() is not None:
+            logger.error(f"Error in callback: {task.exception()!r}")
+    
+    def _connection_ended(self, held_for: float):
+        """
+        Put the waits between attempts back to the start after a connection that held.
+        """
+        if held_for >= HELD_LONG_ENOUGH:
+            self._attempts = 0
+    
+    def _next_delay(self) -> float:
+        """
+        Get the wait before the next attempt, in seconds, and count the attempt.
+        
+        Up to half of it is random, so that the modules of a CoreHub that comes
+        back do not all call it at the same moment.
+        """
+        attempts = self._attempts
+        self._attempts += 1
+        if attempts == 0:
+            return 0.0
+        longest = min(FIRST_RETRY_DELAY * 2 ** min(attempts - 1, 30), MAX_RETRY_DELAY)
+        return longest * random.uniform(0.5, 1.0)
             
     def _start_reconnect_task(self):
         """
         Start the reconnection task if not already running.
+        
+        A running one needs no telling: it ends only on a live connection.
         """
         if self._reconnect_task is None or self._reconnect_task.done():
-            self._reconnect_task = asyncio.create_task(self._reconnect())
+            self._reconnect_task = asyncio.ensure_future(self._reconnect())
             
     async def _stop_reconnect_task(self) -> bool:
         """
@@ -453,186 +542,84 @@ class GluesyncClient:
         task = self._reconnect_task
         if task is None or task.done():
             return False
-        # Called from a callback of the reconnection: the task cannot wait for
-        # itself, it ends when it finds closed_by_client set.
-        if task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.wait({task})
+        task.cancel()
+        await asyncio.wait({task})
         logger.info("Reconnection stopped by client")
         return True
             
     async def _reconnect(self):
         """
-        Reconnection logic with retry and exponential backoff.
+        Try to connect until there is a live connection or disconnect() is called.
 
-        Behaviour (ported from the Node.js SDK):
-        - If a specific host is known (explicit or previously discovered), first try
-          to reconnect directly to that host.
-        - If direct reconnection fails, immediately fall back to UDP discovery
-          on the same attempt (the CoreHub may have changed IP).
-        - Repeat this process indefinitely with exponential backoff until
-          reconnection succeeds or the application is shut down.
-        - When the backoff delay reaches the maximum, reset it to 1 second
-          and increment a cycle counter (infinite retry with periodic reset).
-        - disconnect() ends it. The closed_by_client checks are needed besides
-          the cancellation: asyncio.wait_for can swallow one before Python 3.12.
+        There is no last attempt: whatever makes one fail (no network, no DNS
+        name, TLS, a timeout, a refused or unreadable license) leads to the next.
+        The condition is checked again after the callbacks, during which the new
+        connection can be lost too.
+
+        disconnect() ends it. The _stay_connected checks are needed besides the
+        cancellation: asyncio.wait_for can swallow one before Python 3.12.
         """
-        if self._reconnecting:
-            return
-
         self._reconnecting = True
-        logger.info("Starting reconnection process...")
-
-        # Notify listeners that we're trying to reconnect
-        if self.on_reconnecting:
-            await self._call_callback(self.on_reconnecting)
-
-        retry_count = 0
-        backoff_delay = 1.0
-        max_backoff = 30.0
-        cycle_count = 0
-        previous_host = None
-
         try:
-            while not self._connection.closed_by_client:
-                # Defined here so the except handler below can always reference
-                # it safely, even when Phase 2 (discovery) is skipped.
-                previous_host = None
+            logger.info("Starting reconnection process...")
+            if self.on_reconnecting:
+                await self._call_callback(self.on_reconnecting)
+            
+            while self._stay_connected and not self.is_connected:
+                delay = self._next_delay()
+                if delay:
+                    logger.info(f"Waiting {delay:.1f} seconds before the next reconnection attempt...")
+                    await asyncio.sleep(delay)
                 try:
-                    # Phase 1: Try direct reconnection to the known host
-                    if self.host:
-                        if retry_count == 0:
-                            logger.info(
-                                f"CoreHub address known ({self.host}), attempting direct reconnection..."
-                            )
-                        else:
-                            logger.info(
-                                f"Reconnection attempt {retry_count} (cycle {cycle_count}) to known CoreHub address ({self.host})..."
-                            )
-
-                        try:
-                            await self._attempt_reconnect()
-                            return  # Successfully reconnected
-                        except Exception as direct_error:
-                            logger.warning(
-                                f"Direct reconnection to {self.host} failed: {direct_error}"
-                            )
-                            if self._host_explicitly_set:
-                                # The host was provided explicitly (e.g. a
-                                # hardcoded CoreHub DNS name on a platform without
-                                # UDP discovery such as Windows). Never clear it
-                                # nor fall back to discovery - just keep retrying
-                                # the same host with exponential backoff.
-                                logger.info(
-                                    "Host was explicitly configured; will keep retrying it directly (skipping UDP discovery)."
-                                )
-                                raise
-                            logger.info(
-                                "CoreHub may have changed IP address, attempting re-discovery..."
-                            )
-
-                    # Phase 2: Fall back to UDP discovery
-                    previous_host = self.host
-                    self.host = None
-
-                    logger.info("Using UDP autodiscovery to find CoreHub...")
-                    discovery = CoreHubDiscovery(
-                        start_port=self.discovery_start_port,
-                        port_range=self.discovery_port_range,
-                    )
-                    corehub_address = await discovery.discover_corehub(
-                        ssl_context=self.ssl_context,
-                        verify_ssl=self.verify_ssl,
-                    )
-                    if self._connection.closed_by_client:
-                        return
-
-                    if previous_host and previous_host != corehub_address:
-                        logger.info(
-                            f"CoreHub IP changed from {previous_host} to {corehub_address}"
-                        )
-
-                    self.host = corehub_address
-                    logger.info(
-                        f"CoreHub discovered at {corehub_address}, attempting reconnection..."
-                    )
-
                     await self._attempt_reconnect()
-                    return
-
-                except Exception as reconnect_error:
-                    if self._connection.closed_by_client:
-                        return
-
-                    retry_count += 1
-                    logger.warning(
-                        f"Reconnection attempt {retry_count} (cycle {cycle_count}) failed: {reconnect_error}"
-                    )
-
-                    # Restore previous host if discovery failed so we can
-                    # retry direct connection on the next iteration
-                    if not self.host and previous_host:
-                        self.host = previous_host
-
-                    logger.info(
-                        f"Waiting {backoff_delay} seconds before next reconnection attempt..."
-                    )
-                    await asyncio.sleep(backoff_delay)
-                    backoff_delay = min(backoff_delay * 2, max_backoff)
-
-                    # Reset backoff when we hit the ceiling (like Node.js SDK)
-                    if backoff_delay >= max_backoff:
-                        backoff_delay = 1.0
-                        cycle_count += 1
-                        logger.info(
-                            f"Completed backoff cycle {cycle_count}, resetting delay to 1 second"
-                        )
+                except Exception as e:
+                    logger.warning(f"Reconnection attempt failed: {e}")
         finally:
-            # Stopped during discovery: keep the known host for a later connect()
-            if not self.host and previous_host:
-                self.host = previous_host
             self._reconnecting = False
             
     async def _attempt_reconnect(self):
         """
-        Attempt to reconnect to the CoreHub.
+        Attempt once to reconnect: to the known host, then to a discovered one.
         """
         try:
-            # Create a new connection
-            self._connection = WebSocketConnection(
-                host=self.host,
-                port=self.port,
-                headers=self.get_connection_headers(),
-                ssl_context=self.ssl_context,
-                ping_interval=self.ping_interval,
-                timeout=self.timeout,
-                verify_ssl=self.verify_ssl
-            )
-            
-            # Set up event handlers
-            self._connection.on_connected = self._handle_connected
-            self._connection.on_disconnected = self._handle_disconnected
-            self._connection.on_error = self._handle_error
-            
-            # Connect to the server
-            token = await self._connection.connect()
-            if self._connection.closed_by_client:
-                return token
-            self._token = token
-            
-            # Successfully reconnected
-            logger.info(f"Successfully reconnected to CoreHub at {self.host}:{self.port}")
-            self._reconnecting = False
-            
-            # Notify listeners that we've reconnected
-            if self.on_reconnected:
-                await self._call_callback(self.on_reconnected, token)
-                
-            # Always notify token update listeners when reconnected with a new token
-            if self.on_token_updated:
-                await self._call_callback(self.on_token_updated, token)
-                
-            return token
+            token = await self._open_connection()
         except Exception as e:
-            logger.error(f"Reconnection attempt failed: {e}")
-            raise
+            # A host that was provided explicitly (e.g. a DNS name on a platform
+            # without UDP discovery such as Windows) is never given up.
+            if self._host_explicitly_set or not self._stay_connected:
+                raise
+            logger.warning(f"Direct reconnection to {self.host} failed: {e}")
+            token = await self._reconnect_to_discovered_host()
+        
+        if not self._stay_connected:
+            # Stopped during the handshake
+            if self.is_connected:
+                await self._connection.disconnect()
+            return
+        
+        logger.info(f"Successfully reconnected to CoreHub at {self.host}:{self.port}")
+        if self.on_reconnected:
+            await self._call_callback(self.on_reconnected, token)
+        if self.on_token_updated:
+            await self._call_callback(self.on_token_updated, token)
+    
+    async def _reconnect_to_discovered_host(self) -> str:
+        """
+        The CoreHub may have changed address: look for it, then connect.
+        """
+        known_host = self.host
+        logger.info("Using UDP autodiscovery to find CoreHub...")
+        discovery = CoreHubDiscovery(
+            start_port=self.discovery_start_port,
+            port_range=self.discovery_port_range,
+        )
+        found_host = await discovery.discover_corehub(
+            ssl_context=self.ssl_context,
+            verify_ssl=self.verify_ssl,
+        )
+        if not self._stay_connected:
+            raise GluesyncConnectionError("Disconnected by client")
+        if found_host != known_host:
+            logger.info(f"CoreHub address changed from {known_host} to {found_host}")
+        self.host = found_host
+        return await self._open_connection()
